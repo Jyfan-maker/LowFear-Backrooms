@@ -36,8 +36,8 @@ for f in context.c init.c input.c monitor.c platform.c vulkan.c window.c \
 done
 ar rcs libglfw3.a *.o
 
-# 2) 回到项目根目录编译主程序
-cd ../../..
+# 2) 回到项目根目录编译主程序（build 目录需上溯 4 层）
+cd ../../../..
 g++ -std=c++17 -O2 src/main.cpp tools/glad/src/glad.c \
   -Iinclude -Itools/glad/include -Itools/glfw/glfw-3.4/include -Itools/glm/glm \
   -Ltools/glfw/glfw-3.4/build -lglfw3 -lz \
