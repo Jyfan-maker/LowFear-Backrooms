@@ -2,8 +2,7 @@
 in vec3 FragPos;
 in vec3 Normal;
 in vec2 UV;
-in float Surface;
-in vec3 WorldPos;
+flat in int Surface;
 
 out vec4 FragColor;
 
@@ -34,7 +33,7 @@ void main()
 {
     vec3 N = normalize(Normal);
     vec3 base;
-    int s = int(Surface + 0.5);
+    int s = Surface;
 
     if (s == 0) {
         // Carpet: brownish, mottled with value noise + a faint grid of dirt.
@@ -59,31 +58,33 @@ void main()
     }
 
     // --- lighting: ambient + point lights with distance attenuation ---
-    vec3 result = base * 0.10; // very low ambient
-    for (int i = 0; i < lampCount && i < 16; ++i) {
+    vec3 result = base * 0.10;
+    for (int i = 0; i < lampCount; ++i) {
         vec3 toLight = lampPositions[i] - FragPos;
-        float dist = length(toLight);
+        float distanceSquared = dot(toLight, toLight);
+        float dist = sqrt(distanceSquared);
         vec3 L = toLight / max(dist, 0.0001);
         float diff = max(dot(N, L), 0.0);
-        float atten = 1.0 / (1.0 + 0.12 * dist + 0.030 * dist * dist);
-        // gentle, desynchronized flicker on each lamp
+        float atten = 1.0 / (1.0 + 0.12 * dist + 0.030 * distanceSquared);
+        float localLight = 1.0 - smoothstep(5.0, 11.0, dist);
         float fl = 1.0 - flicker * (0.5 + 0.5 * sin(time * (7.0 + float(i) * 1.3) + float(i) * 2.1))
                    * step(0.7, hash21(vec2(float(i), floor(time * 3.0))));
-        result += lampColors[i] * (diff * 0.9 + 0.15) * atten * fl * base * 2.2;
-    }
+        result += lampColors[i] * (diff * 0.9 + 0.15) * atten * fl * base * localLight * 2.2;
 
-    // proximity glow: a bright pool right under each fluorescent panel
-    for (int i = 0; i < lampCount && i < 16; ++i) {
-        float d = length(FragPos - lampPositions[i]);
-        result += lampColors[i] * exp(-d * d * 0.9) * 0.10;
+        if (s == 2) {
+            vec2 offset = abs(toLight.xz);
+            float panel = (1.0 - smoothstep(0.79, 0.82, offset.x))
+                        * (1.0 - smoothstep(0.23, 0.26, offset.y));
+            float housing = (1.0 - smoothstep(0.88, 0.91, offset.x))
+                          * (1.0 - smoothstep(0.32, 0.35, offset.y));
+            result = mix(result, vec3(0.10, 0.10, 0.08), housing);
+            result += lampColors[i] * (panel * 1.35 + exp(-distanceSquared * 1.6) * 0.16) * fl;
+        }
     }
 
     // --- exponential-squared fog: the endless, hazy distance ---
     float dist = length(viewPos - FragPos);
-    float fogFactor = 1.0 - exp(-pow(dist * fogDensity, 2.0));
-    fogFactor = clamp(fogFactor, 0.0, 1.0);
-    vec3 color = mix(result, fogColor, fogFactor);
-
-    // subtle vignette-ish darkening toward darkness, no full-screen flashes
-    FragColor = vec4(color, 1.0);
+    float opticalDepth = dist * fogDensity;
+    float fogFactor = 1.0 - exp(-opticalDepth * opticalDepth);
+    FragColor = vec4(mix(result, fogColor, fogFactor), 1.0);
 }

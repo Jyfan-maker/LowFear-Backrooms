@@ -1,0 +1,2 @@
+build_ucrt64.sh text eol=lf
+run_backrooms.bat text eol=crlf

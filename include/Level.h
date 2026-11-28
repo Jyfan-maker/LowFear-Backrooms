@@ -2,8 +2,12 @@
 #define LEVEL_H
 
 #include <glm/glm.hpp>
+#include <algorithm>
+#include <array>
+#include <iterator>
 #include <vector>
 #include <random>
+#include <cmath>
 
 // One vertex of generated geometry. `surface`: 0=floor, 1=wall, 2=ceiling
 struct Vertex {
@@ -21,24 +25,22 @@ public:
     static const int H = 15;
     static constexpr float CELL = 3.0f;
     static constexpr float CEIL = 3.2f;
+    static constexpr float EYE_HEIGHT = 1.65f;
 
     bool floor[W][H];
-    float height[W][H];
+    float height[W + 1];  // height at each X grid boundary
     std::vector<Vertex> vertices;
     std::vector<glm::vec3> lights;   // fluorescent lamp positions (point lights)
     glm::vec3 spawn;
     unsigned seed;
 
-    Level() : seed(0) {
-        for (int x = 0; x < W; ++x)
-            for (int y = 0; y < H; ++y) { floor[x][y] = false; height[x][y] = 0.0f; }
-    }
+    Level() : floor{}, height{}, seed(0) {}
 
     glm::vec2 worldToCell(float x, float z) const {
         return glm::vec2(x / CELL + W * 0.5f, z / CELL + H * 0.5f);
     }
     glm::vec3 cellCenter(int cx, int cy) const {
-        return glm::vec3((cx - W * 0.5f + 0.5f) * CELL, height[cx][cy],
+        return glm::vec3((cx - W * 0.5f + 0.5f) * CELL, (height[cx] + height[cx + 1]) * 0.5f,
                          (cy - H * 0.5f + 0.5f) * CELL);
     }
     bool isFloor(int cx, int cy) const {
@@ -46,14 +48,15 @@ public:
     }
     bool isFloorWorld(float x, float z) const {
         glm::vec2 c = worldToCell(x, z);
-        return isFloor((int)c.x, (int)c.y);
+        return isFloor(static_cast<int>(std::floor(c.x)), static_cast<int>(std::floor(c.y)));
     }
     float floorHeight(float x, float z) const {
-        glm::vec2 c = worldToCell(x, z);
-        int cx = (int)c.x, cy = (int)c.y;
-        return isFloor(cx, cy) ? height[cx][cy] : 0.0f;
+        const float cellX = worldToCell(x, z).x;
+        const int column = static_cast<int>(std::floor(cellX));
+        if (column < 0 || column >= W) return 0.0f;
+        return glm::mix(height[column], height[column + 1], cellX - column);
     }
-    // Can a circle of radius r stand at (x,z)?  Checks four corners.
+    // Sample the corners of the player's collision box.
     bool canStand(float x, float z, float r) const {
         const float d[2] = { -r, r };
         for (float dx : d) for (float dz : d) {
@@ -65,145 +68,56 @@ public:
     void generate(unsigned s) {
         seed = s;
         std::mt19937 rng(s);
-        for (int x = 0; x < W; ++x)
-            for (int y = 0; y < H; ++y) { floor[x][y] = false; height[x][y] = 0.0f; }
+        for (auto& column : floor) std::fill(std::begin(column), std::end(column), false);
 
-        // --- 1. grow a connected corridor network (tree with branches) ---
-        std::vector<glm::ivec2> frontier;
-        int sx = W / 2, sy = H / 2;
-        floor[sx][sy] = true;
-        frontier.push_back(glm::ivec2(sx, sy));
-        const int dirs[4][2] = { {1,0}, {-1,0}, {0,1}, {0,-1} };
-        int target = 105;
-        int guard = 0;
-        while (!frontier.empty() && countFloor() < target && guard++ < 4000) {
-            size_t i = rng() % frontier.size();
-            glm::ivec2 cur = frontier[i];
-            int d = rng() % 4;
-            int nx = cur.x + dirs[d][0], ny = cur.y + dirs[d][1];
-            if (nx >= 1 && nx < W - 1 && ny >= 1 && ny < H - 1 && !floor[nx][ny]) {
-                floor[nx][ny] = true;
-                frontier.push_back(glm::ivec2(nx, ny));
-            } else if (rng() % 3 == 0) {
-                frontier.erase(frontier.begin() + i);
+        // Connect odd grid cells with one-tile passages, retaining walls between adjacent routes.
+        const glm::ivec2 origin(W / 2, H / 2);
+        const std::array<glm::ivec2, 4> directions = {
+            glm::ivec2(1, 0), glm::ivec2(-1, 0), glm::ivec2(0, 1), glm::ivec2(0, -1)
+        };
+        std::vector<glm::ivec2> path = {origin};
+        floor[origin.x][origin.y] = true;
+        while (!path.empty()) {
+            const glm::ivec2 here = path.back();
+            auto choices = directions;
+            std::shuffle(choices.begin(), choices.end(), rng);
+            bool extended = false;
+            for (const auto& step : choices) {
+                const glm::ivec2 next = here + 2 * step;
+                if (next.x < 1 || next.x >= W - 1 || next.y < 1 || next.y >= H - 1 ||
+                    floor[next.x][next.y]) continue;
+                const glm::ivec2 between = here + step;
+                floor[between.x][between.y] = floor[next.x][next.y] = true;
+                path.push_back(next);
+                extended = true;
+                break;
             }
+            if (!extended) path.pop_back();
         }
 
-        // --- 2. carve a few rooms and guarantee at least one branch/loop ---
-        for (int k = 0; k < 5; ++k) {
-            int rx = 1 + rng() % (W - 4), ry = 1 + rng() % (H - 4);
-            int rw = 2 + rng() % 2, rh = 2 + rng() % 2;
-            for (int i = 0; i < rw; ++i)
-                for (int j = 0; j < rh; ++j)
-                    if (rx + i < W - 1 && ry + j < H - 1) floor[rx + i][ry + j] = true;
+        // Open extra links to form loops and junctions, then widen three areas into rooms.
+        for (int i = 0; i < 10; ++i) {
+            const int x = 2 + rng() % (W - 4);
+            const int z = 2 + rng() % (H - 4);
+            if ((x + z) % 2 == 1) floor[x][z] = true;
         }
-        // Extra connections -> loops and branches (walkable, not dead-end only)
-        for (int k = 0; k < 6; ++k) {
-            int cx = 2 + rng() % (W - 4), cy = 2 + rng() % (H - 4);
-            if (floor[cx][cy]) {
-                int d = rng() % 4;
-                int nx = cx + dirs[d][0], ny = cy + dirs[d][1];
-                if (nx > 0 && nx < W - 1 && ny > 0 && ny < H - 1) floor[nx][ny] = true;
-            }
+        for (int i = 0; i < 3; ++i) {
+            const int x = 1 + 2 * (rng() % ((W - 3) / 2));
+            const int z = 1 + 2 * (rng() % ((H - 3) / 2));
+            for (int dx = 0; dx < 3; ++dx)
+                for (int dz = 0; dz < 3; ++dz)
+                    floor[x + dx][z + dz] = true;
         }
 
-        // --- 3. ramps: piecewise-linear height along X (walkable slopes) ---
-        int upStart = 3 + rng() % 3;
-        int downStart = upStart + 4;
-        for (int x = 0; x < W; ++x) {
-            float h;
-            if (x < upStart)            h = 0.0f;
-            else if (x < upStart + 3)   h = 0.9f * (x - upStart) / 3.0f;
-            else if (x < downStart)     h = 0.9f;
-            else if (x < downStart + 3) h = 0.9f * (downStart + 3 - x) / 3.0f;
-            else                        h = 0.0f;
-            for (int y = 0; y < H; ++y) height[x][y] = h;
+        const int upStart = 3 + rng() % 3;
+        const int downStart = upStart + 4;
+        for (int x = 0; x <= W; ++x) {
+            const float rise = (x - upStart) / 3.0f;
+            const float fall = (downStart + 3 - x) / 3.0f;
+            height[x] = 0.9f * glm::clamp(std::min(rise, fall), 0.0f, 1.0f);
         }
-
-        // --- 4. spawn on a floor tile near the middle ---
-        for (int r = 0; r < W; ++r) {
-            for (int dx = -r; dx <= r; ++dx) for (int dy = -r; dy <= r; ++dy) {
-                int cx = sx + dx, cy = sy + dy;
-                if (isFloor(cx, cy)) {
-                    spawn = cellCenter(cx, cy) + glm::vec3(0.0f, 1.65f, 0.0f);
-                    goto foundSpawn;
-                }
-            }
-        }
-        spawn = glm::vec3(0.0f, 1.65f, 0.0f);
-    foundSpawn:
-
-        // --- 5. guarantee connectivity: carve corridors between components ---
-        connectComponents();
-
-        // --- 6. re-pick spawn on the main connected component ---
-        {
-            int sx2 = W/2, sy2 = H/2;
-            for (int r = 0; r < W; ++r) {
-                bool found = false;
-                for (int dx = -r; dx <= r && !found; ++dx)
-                    for (int dy = -r; dy <= r && !found; ++dy) {
-                        int cx = sx2 + dx, cy = sy2 + dy;
-                        if (isFloor(cx, cy)) {
-                            spawn = cellCenter(cx, cy) + glm::vec3(0.0f, 1.65f, 0.0f);
-                            found = true;
-                        }
-                    }
-                if (found) break;
-            }
-        }
-
+        spawn = cellCenter(origin.x, origin.y) + glm::vec3(0, EYE_HEIGHT, 0);
         buildGeometry();
-    }
-
-    void connectComponents() {
-        int comp[W][H];
-        for (int x = 0; x < W; ++x) for (int y = 0; y < H; ++y) comp[x][y] = -1;
-        std::vector<std::vector<glm::ivec2>> comps;
-        const int dirs[4][2] = { {1,0}, {-1,0}, {0,1}, {0,-1} };
-        for (int x0 = 0; x0 < W; ++x0) for (int y0 = 0; y0 < H; ++y0) {
-            if (!floor[x0][y0] || comp[x0][y0] != -1) continue;
-            int id = (int)comps.size();
-            comps.push_back({});
-            std::vector<glm::ivec2> q = { glm::ivec2(x0, y0) };
-            comp[x0][y0] = id;
-            for (size_t i = 0; i < q.size(); ++i) {
-                int x = q[i].x, y = q[i].y;
-                comps[id].push_back(glm::ivec2(x, y));
-                for (auto& d : dirs) {
-                    int nx = x + d[0], ny = y + d[1];
-                    if (isFloor(nx, ny) && comp[nx][ny] == -1) {
-                        comp[nx][ny] = id;
-                        q.push_back(glm::ivec2(nx, ny));
-                    }
-                }
-            }
-        }
-        if (comps.size() <= 1) return;
-        // main component = largest
-        int mainId = 0;
-        for (size_t i = 1; i < comps.size(); ++i)
-            if (comps[i].size() > comps[mainId].size()) mainId = (int)i;
-        for (int id = 0; id < (int)comps.size(); ++id) {
-            if (id == mainId) continue;
-            // find the closest pair of tiles between this component and the main one
-            int bestA = -1, bestB = -1, bestD = 999;
-            for (size_t a = 0; a < comps[id].size(); ++a)
-                for (size_t b = 0; b < comps[mainId].size(); ++b) {
-                    int d = abs(comps[id][a].x - comps[mainId][b].x) +
-                            abs(comps[id][a].y - comps[mainId][b].y);
-                    if (d < bestD) { bestD = d; bestA = (int)a; bestB = (int)b; }
-                }
-            if (bestA < 0) continue;
-            glm::ivec2 A = comps[id][bestA], B = comps[mainId][bestB];
-            // carve an L-shaped corridor (X first, then Y)
-            int x = A.x, y = A.y;
-            while (x != B.x) { x += (B.x > x) ? 1 : -1; floor[x][y] = true; }
-            while (y != B.y) { y += (B.y > y) ? 1 : -1; floor[x][y] = true; }
-            // update component membership for the merged tiles
-            for (int xx = 0; xx < W; ++xx) for (int yy = 0; yy < H; ++yy)
-                if (floor[xx][yy] && comp[xx][yy] == id) comp[xx][yy] = mainId;
-        }
     }
 
     int countFloor() const {
@@ -219,52 +133,26 @@ public:
         for (int x = 0; x < W; ++x) {
             for (int y = 0; y < H; ++y) {
                 if (!floor[x][y]) continue;
-                float fy = height[x][y];
-                float cy = fy + CEIL;
-                glm::vec3 c = cellCenter(x, y);
-                float x0 = c.x - h, x1 = c.x + h;
-                float z0 = c.z - h, z1 = c.z + h;
+                const glm::vec3 center = cellCenter(x, y);
+                const float x0 = center.x - h, x1 = center.x + h;
+                const float z0 = center.z - h, z1 = center.z + h;
+                const float left = height[x], right = height[x + 1];
+                const glm::vec3 a(x0, left, z0), b(x1, right, z0);
+                const glm::vec3 c(x1, right, z1), d(x0, left, z1);
+                const glm::vec3 up(0, CEIL, 0);
+                const glm::vec3 normal = glm::normalize(glm::vec3(left - right, CELL, 0));
 
-                // floor (normal +Y); uv uses world coords so the pattern repeats
-                addQuad(glm::vec3(x0, fy, z0), glm::vec3(x1, fy, z0),
-                        glm::vec3(x1, fy, z1), glm::vec3(x0, fy, z1),
-                        glm::vec3(0, 1, 0), 0);
-                // ceiling (normal -Y)
-                addQuad(glm::vec3(x1, cy, z0), glm::vec3(x0, cy, z0),
-                        glm::vec3(x0, cy, z1), glm::vec3(x1, cy, z1),
-                        glm::vec3(0, -1, 0), 2);
+                addQuad(a, b, c, d, normal, 0);
+                addQuad(b + up, a + up, d + up, c + up, -normal, 2);
+                if (!isFloor(x - 1, y)) addQuad(d, a, a + up, d + up, glm::vec3(1, 0, 0), 1);
+                if (!isFloor(x + 1, y)) addQuad(b, c, c + up, b + up, glm::vec3(-1, 0, 0), 1);
+                if (!isFloor(x, y - 1)) addQuad(b, a, a + up, b + up, glm::vec3(0, 0, 1), 1);
+                if (!isFloor(x, y + 1)) addQuad(d, c, c + up, d + up, glm::vec3(0, 0, -1), 1);
 
-                // walls on the four sides that face non-floor tiles
-                if (!isFloor(x - 1, y))
-                    addQuad(glm::vec3(x0, fy, z1), glm::vec3(x0, fy, z0),
-                            glm::vec3(x0, cy, z0), glm::vec3(x0, cy, z1),
-                            glm::vec3(1, 0, 0), 1);
-                if (!isFloor(x + 1, y))
-                    addQuad(glm::vec3(x1, fy, z0), glm::vec3(x1, fy, z1),
-                            glm::vec3(x1, cy, z1), glm::vec3(x1, cy, z0),
-                            glm::vec3(-1, 0, 0), 1);
-                if (!isFloor(x, y - 1))
-                    addQuad(glm::vec3(x1, fy, z0), glm::vec3(x0, fy, z0),
-                            glm::vec3(x0, cy, z0), glm::vec3(x1, cy, z0),
-                            glm::vec3(0, 0, 1), 1);
-                if (!isFloor(x, y + 1))
-                    addQuad(glm::vec3(x0, fy, z1), glm::vec3(x1, fy, z1),
-                            glm::vec3(x1, cy, z1), glm::vec3(x0, cy, z1),
-                            glm::vec3(0, 0, -1), 1);
-
-                // a lamp every few tiles -> point-light sources in the scene
-                if ((x * W + y) % 17 == 0)
-                    lights.push_back(glm::vec3(c.x, cy - 0.12f, c.z));
+                // These locations lie on the maze lattice in different areas.
+                if (y % 2 == 1 && (x + 2 * y) % 8 == 3)
+                    lights.push_back(center + glm::vec3(0, CEIL - 0.12f, 0));
             }
-        }
-        // Guarantee at least two lamps/lights as required.
-        if (lights.size() < 2) {
-            for (int x = 0; x < W && lights.size() < 2; ++x)
-                for (int y = 0; y < H && lights.size() < 2; ++y)
-                    if (floor[x][y]) {
-                        glm::vec3 c = cellCenter(x, y);
-                        lights.push_back(glm::vec3(c.x, height[x][y] + CEIL - 0.12f, c.z));
-                    }
         }
     }
 

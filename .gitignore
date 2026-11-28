@@ -16,3 +16,6 @@ tools/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Captures awaiting selection for the README
+screenshots/opengl/
