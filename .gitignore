@@ -1,0 +1,18 @@
+# build artifacts
+*.exe
+*.o
+*.a
+*.obj
+*.lib
+*.dll
+build/
+
+# local dependency packages (download from README instead)
+tools/
+*.zip
+*.msi
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
